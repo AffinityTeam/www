@@ -10149,10 +10149,14 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
     * @type {String}
     * @public
     */
-    this.GetUserDataApi = Affinity2018.Path + 'Api/GetLoginData'; 
+    this.GetUserDataApi = Affinity2018.Path + 'Api/GetLoginData';
 
-
-
+    /**
+    * Description.    The API end point for per-identity name lookups (login only, §10).
+    * @type {String}
+    * @public
+    */
+    this.GetEmployeeNameApi = Affinity2018.Path + 'Api/GetEmployeeName';
 
     /**
     * Description.    The API end point for getting form employee user data.
@@ -10332,6 +10336,7 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
     [
       '_init',
       '_getUserData', '_gotUserData', '_getUserDataError',
+      '_resolveIdentityPersonNames',
       '_getEmployeeData', '_gotEmployeeData', '_gotEmployeeDataError', '_isEmployeeDataReady',
       '_loadHtmlTemplates', '_templatesLoaded', '_loadHtmlTemplatesError',
 
@@ -12250,11 +12255,32 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
           //)
           if (profile.hasOwnProperty('CompanyNumber') && profile.hasOwnProperty('EmployeeNo'))
           {
-            Affinity2018.UserProfile = profile;
-            window.dispatchEvent(new Event('GotUserData'));
-            window.dispatchEvent(new CustomEvent('GAReady', { bubbles: true, detail: { companyNumber: Affinity2018.UserProfile.CompanyNumber, employeeNumber: Affinity2018.UserProfile.EmployeeNumber } }));
-            this.OnInit();
-            return;
+            // §5.2 cache-bust. sessionStorage has no TTL, so the profile the browser cached would
+            // otherwise live for the whole tab — exactly the AF-142 failure (a new field the cached
+            // payload never carried). Two separate staleness cases:
+            //
+            //   1. SCHEMA — the cached copy predates this contract (no ProfileVersion, no
+            //      Identities[]). Detected locally, no server call needed.
+            //   2. CONTENT — the linked set or a per-identity privilege changed while this tab
+            //      stayed open (an identity linked/unlinked, MEMBERTYPE changed, Admin page
+            //      granted/revoked). Only the server knows, so the token it returns is compared
+            //      against the one stored here.
+            //
+            // The comparison happens on the inbox fetch rather than here: the inbox response carries
+            // the same token, so a stale profile is noticed without spending a login round-trip on
+            // every load. Until that fetch lands, the cached copy is used as-is so the page can paint.
+            if (!profile.ProfileVersion || !Array.isArray(profile.Identities))
+            {
+              sessionStorage.removeItem('UserProfile');
+            }
+            else
+            {
+              Affinity2018.UserProfile = profile;
+              window.dispatchEvent(new Event('GotUserData'));
+              window.dispatchEvent(new CustomEvent('GAReady', { bubbles: true, detail: { companyNumber: Affinity2018.UserProfile.CompanyNumber, employeeNumber: Affinity2018.UserProfile.EmployeeNumber } }));
+              this.OnInit();
+              return;
+            }
           }
         }
         catch (joErr)
@@ -12302,6 +12328,28 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
       var isFormAdmin = false;
       if (response.data.hasOwnProperty('IsFormAdmin')) isFormAdmin = response.data.IsFormAdmin === true;
 
+      // §5.2: per-identity facts for DISPLAY only. They feed the multi-identity lozenge (§10) and
+      // the admin-mode toggle predicate (§5.3: identities.some(i => i.memberType === 'P')).
+      // They never decide a permission — every row flag is server-computed by FormAccessPolicy and
+      // each lifecycle action is re-decided at its endpoint.
+      var identities = [];
+      if (response.data.hasOwnProperty('Identities') && Array.isArray(response.data.Identities))
+      {
+        identities = response.data.Identities.map(function (i)
+        {
+          return {
+            employeeNo: i.EmployeeNo,
+            memberType: i.MemberType ? String(i.MemberType).toUpperCase() : null,
+            isSystemAdmin: i.IsSystemAdmin === true,
+            isFormAdmin: i.IsFormAdmin === true,
+            displayName: i.DisplayName || null,
+            roleDescription: i.RoleDescription || null,
+            isPrimary: i.IsPrimary === true
+          };
+        });
+      }
+      var profileVersion = response.data.ProfileVersion || null;
+
       // AF-142: Populate LinkedOriginators (all GUIDs the current user owns — primary + linked).
       // Lowercased so the form.js filter can compare case-insensitively. The primary UserGuid
       // is always added below to guarantee the filter excludes at least the current user.
@@ -12319,6 +12367,8 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
         Country: country,
         MemberType: memberType,
         IsFormAdmin: isFormAdmin,
+        Identities: identities,
+        ProfileVersion: profileVersion,
         LinkedOriginators: linkedOriginators
       };
       Affinity2018.UserProfile.UserGuid = 'e' + Affinity2018.UserProfile.EmployeeNumber.padLeft('0', 7) + '-' + Affinity2018.UserProfile.CompanyNumber + '-0000-0000-000000000000';
@@ -12329,6 +12379,7 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
       if ('sessionStorage' in window) sessionStorage.setItem('UserProfile', JSON.stringify(Affinity2018.UserProfile));
       window.dispatchEvent(new Event('GotUserData'));
       window.dispatchEvent(new CustomEvent('GAReady', { bubbles: true, detail: { companyNumber: Affinity2018.UserProfile.CompanyNumber, employeeNumber: Affinity2018.UserProfile.EmployeeNumber } }));
+      this._resolveIdentityPersonNames();
       this.OnInit();
     }
     else
@@ -12358,6 +12409,48 @@ Affinity2018.Classes.Apps.CleverForms.Default = class
     Affinity2018.LogError('Bootstrap Error', 'critical', error);
     this.OnError(error);
     Affinity2018.HidePageLoader();
+  }
+
+  /**
+   * Resolves each linked identity's own display name (§10 lozenge label).
+   *
+   * GetLoginData stamps the canonical store name on every Identities[] row, which hides that
+   * the two roles are different PERSON rows (e.g. a real person and an admin member row).
+   * This fetches each identity's OWN name once per login via Api/GetEmployeeName — never per
+   * inbox row — and stores it as Identities[i].personName. The fetch is fire-and-forget: the
+   * inbox lozenge falls back to the API DisplayName until the lookups land, and a miss
+   * (terminated row, admin placeholder) keeps the API DisplayName.
+   */
+  _resolveIdentityPersonNames()
+  {
+    var identities = Affinity2018.UserProfile && Affinity2018.UserProfile.Identities;
+    if (!Array.isArray(identities) || identities.length === 0) return;
+
+    identities.forEach(function (identity)
+    {
+      if (identity.employeeNo === null || identity.employeeNo === undefined) return;
+      axios({
+        method: 'GET',
+        url: this.GetEmployeeNameApi,
+        params: { employeeNo: identity.employeeNo }
+      })
+        .then(function (response)
+        {
+          var name = response && response.data && response.data.Name;
+          if (typeof name !== 'string' || name.trim() === '') return;
+          identity.personName = name.trim();
+          if ('sessionStorage' in window && sessionStorage.getItem('UserProfile'))
+          {
+            // Re-persist so a mid-session refresh keeps the resolved names.
+            sessionStorage.setItem('UserProfile', JSON.stringify(Affinity2018.UserProfile));
+          }
+          window.dispatchEvent(new CustomEvent('IdentityPersonNameResolved', { detail: { employeeNo: identity.employeeNo } }));
+        })
+        .catch(function ()
+        {
+          // Keep the API DisplayName on failure — the lozenge falls back to it.
+        });
+    }, this);
   }
 
 
@@ -23497,7 +23590,8 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
     this.BulkDeleteAPI = '/InboxV2/BulkDelete';
     this.DetailsEndpoint = '/Admin/Details/';
 
-    // Bulk selection state — Map<instanceId, { isArchived, canDelete, canArchive }>
+    // Bulk selection state — Map<instanceId, { isArchived, canDelete, canArchive, canUnarchive }>
+    // Seeded from each row's server-computed DTO flags (never from rendered buttons).
     // Persists across pagination, cleared on page refresh or explicit clear
     this._bulkSelection = new Map();
     this.PayPointAPI = '/Lookup/GetAssignedPayPoints/';
@@ -23602,6 +23696,10 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       '_searchNodeKeyUpHandler',
       '_rowButtonClicked',
 
+      // §1.2 flag-driven rendering helpers
+      '_rowActionButtons', '_actingIdentityLozenge', '_findBulkItem',
+      '_checkProfileVersion',
+
       '_saveHiddenColumns',
       '_applyHiddenColumns',
 
@@ -23669,7 +23767,14 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
     this.MemberType = Affinity2018.UserProfile.MemberType ?? 'null';
     this.IsFormAdmin = Affinity2018.UserProfile.IsFormAdmin ?? false;
 
-    if (this.MemberType === "P" || this.IsFormAdmin)
+    // §5.3 — the mode predicate reads the PAIRED identities, not the session row. A user logged in
+    // as 4569 (M) with a linked 5000001 (P) used to get User mode with no admin toggle at all,
+    // despite holding admin rights. This is a display decision only: what a row may do is decided
+    // by its server-computed flags.
+    this.Identities = Array.isArray(Affinity2018.UserProfile.Identities) ? Affinity2018.UserProfile.Identities : [];
+    this.HasAdminIdentity = this.Identities.some(i => i && i.memberType === 'P');
+
+    if (this.MemberType === "P" || this.IsFormAdmin || this.HasAdminIdentity)
     {
       this.IsPayrollAdmin = true;
       this.ViewMode = this.AdminDefaultView;
@@ -24446,6 +24551,8 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
 
   _gotResults(data)
   {
+    this._checkProfileVersion(data);
+
     for (let category in this.State.CategorySettings)
     {
       if (
@@ -24481,35 +24588,26 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
         categoryNode.querySelector('tbody').innerHTML = html;
 
         // Check for uniform button counts across all rows
-        // If all rows have the same button count, add 'uniform-buttons' class for proper right-alignment
+        // If all rows have the same button count, add 'uniform-buttons' class for proper right-alignment.
+        // Counted from the same flag set the menu renders from, plus its dividers, so the heuristic
+        // cannot drift from _rowActionButtons.
         categoryNode.classList.remove('uniform-buttons');
-        if (this.ViewMode === 'Admin')
+        if (this.State.CategorySettings[category].Items.length > 0)
         {
-          if (this.State.CategorySettings[category].Items.length > 0)
+          let buttonCounts = this.State.CategorySettings[category].Items.map(item => {
+            let n = 0;
+            n += item.CanEdit ? 2 : 1;      // Edit + Details, else View
+            n += item.CanArchive ? 1 : 0;
+            n += item.CanUnarchive ? 1 : 0;
+            n += item.CanDelete ? 1 : 0;
+            // _rowActionButtons puts a divider between every adjacent pair of buttons.
+            if (n > 1) n += n - 1;
+            return n;
+          });
+          let uniqueCounts = new Set(buttonCounts);
+          if (uniqueCounts.size === 1)
           {
-            let buttonCounts = this.State.CategorySettings[category].Items.map(item => {
-              // CanEdit = 2 buttons (Edit + Details), else 1 button (View), plus CanDelete adds 1
-              return (item.CanEdit ? 2 : 1) + (item.CanDelete ? 1 : 0);
-            });
-            let uniqueCounts = new Set(buttonCounts);
-            if (uniqueCounts.size === 1)
-            {
-              categoryNode.classList.add('uniform-buttons');
-            }
-          }
-        }
-        else
-        {
-          if (this.State.CategorySettings[category].Items.length > 0)
-          {
-            let buttonCounts = this.State.CategorySettings[category].Items.map(item => {
-              return (item.CanEdit ? 1 : 0) + (item.CanDelete ? 1 : 0);
-            });
-            let uniqueCounts = new Set(buttonCounts);
-            if (uniqueCounts.size === 1)
-            {
-              categoryNode.classList.add('uniform-buttons');
-            }
+            categoryNode.classList.add('uniform-buttons');
           }
         }
 
@@ -26559,6 +26657,146 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
 
   /**/
 
+  /**
+   * §10 — the ActingMemberType lozenge.
+   *
+   * Only rendered when the user has more than one identity; on a single-identity account it would
+   * be noise on every row. An 'M' identity is labelled by its employee number rather than the letter
+   * 'M', because two M identities differ only by number and "M" tells the reader nothing.
+   *
+   * The value is display-only (§1.1 rule 5): it names the identity the action WILL be recorded
+   * under, not the one picked at login, and it never authorises anything.
+   */
+  /**
+   * §10 — the ActingMemberType lozenge.
+   *
+   * Only rendered when the user has more than one identity; on a single-identity account it would
+   * be noise on every row. Label format: `Role – DisplayName (EmployeeNo)` — e.g. "FormAdmin –
+   * Admin UIM (5000204)" — naming the identity the action will be recorded under.
+   *
+   * The value is display-only (§1.1 rule 5): it names the identity the action WILL be recorded
+   * under, not the one picked at login, and it never authorises anything.
+   */
+  _actingIdentityLozenge(data)
+  {
+    if (!data || !data.ActingMemberType) return '';
+
+    // Single-identity users get no lozenge, regardless of class.
+    if (!this.Identities || this.Identities.length < 2) return '';
+
+    let memberType = data.ActingMemberType;
+    let employeeNo = null;
+    let personName = null;
+
+    if (memberType === 'M')
+    {
+      // M-class: the acting identity is the row's current assignee, which for "mine" rows is
+      // the assignee identity, falling back to the session employee number.
+      employeeNo = data.CurrentAssigneeEmployeeNo || Affinity2018.UserProfile.EmployeeNumber;
+    }
+    else
+    {
+      // Admin classes (P+/P/FormAdmin): the acting identity is the linked identity of that class.
+      // KNOWN LIMITATION: two linked identities of the same class are indistinguishable
+      // client-side (the server does not project ActingEmployeeNo) — prefer the primary one.
+      let matches = this.Identities.filter(i => i && (
+        (memberType === 'FormAdmin' && i.isFormAdmin && i.memberType !== 'P')
+        || (memberType === 'P+' && i.memberType === 'P' && i.isSystemAdmin)
+        || (memberType === 'P' && i.memberType === 'P' && !i.isSystemAdmin)
+      ));
+      let identity = matches.length > 1
+        ? matches.find(i => i.isPrimary) || matches[0]
+        : matches[0];
+      if (identity)
+      {
+        employeeNo = identity.employeeNo;
+        personName = identity.personName || identity.displayName;
+      }
+    }
+
+    if (employeeNo === null || employeeNo === undefined || employeeNo === '')
+    {
+      // No matching identity (e.g. single-identity fallback or unresolved class) — bare class label.
+      let label = memberType === 'M'
+        ? `M ${data.CurrentAssigneeEmployeeNo || Affinity2018.UserProfile.EmployeeNumber}`
+        : memberType;
+      let toneClass = memberType === 'P+' || memberType === 'P'
+        ? 'admin-identity-lozenge'
+        : memberType === 'FormAdmin' ? 'form-admin-identity-lozenge' : 'member-identity-lozenge';
+      return `<span class="lozenge ${toneClass} acting-identity-lozenge">${label}</span>`;
+    }
+
+    // M-class rows: look up the assignee identity among the linked identities; an assignee
+    // outside the linked set keeps the class code below.
+    let matchedIdentity = null;
+    if (memberType === 'M')
+    {
+      matchedIdentity = this.Identities.find(i => i && i.employeeNo === parseInt(employeeNo, 10));
+      if (matchedIdentity) personName = matchedIdentity.personName || matchedIdentity.displayName;
+    }
+    else
+    {
+      matchedIdentity = this.Identities.find(i => i && i.employeeNo === employeeNo);
+    }
+
+    // Role segment: the server-projected friendly role name when present (LoginGateway-style
+    // wording — "Team Member", "Payroll Manager", "Form Admin"), else the bare class code.
+    let roleSegment = matchedIdentity && matchedIdentity.roleDescription || memberType;
+
+    let label = personName
+      ? `${roleSegment} – ${personName} (${employeeNo})`
+      : `${roleSegment} (${employeeNo})`;
+
+    let toneClass = memberType === 'P+' || memberType === 'P'
+      ? 'admin-identity-lozenge'
+      : memberType === 'FormAdmin' ? 'form-admin-identity-lozenge' : 'member-identity-lozenge';
+
+    return `<span class="lozenge ${toneClass} acting-identity-lozenge">${label}</span>`;
+  }
+
+  /**
+   * §1.2 — the row menu, built purely from server-computed flags.
+   *
+   * No <c>category</c> test and no <c>IsArchived</c> branch: the flag set already encodes the §7
+   * row for this user (an archived row has CanEdit=false, CanArchive=false, and CanUnarchive only
+   * when the server will accept it). A button the server would refuse is therefore never rendered —
+   * the §0 failure this whole contract exists to remove.
+   */
+  _rowActionButtons(data)
+  {
+    let buttons = [];
+
+    if (data.CanEdit)
+    {
+      buttons.push(`<button class="menu-item btn-borderless edit">${$a.Lang.ReturnPath('app.cf.inbox.buttons.edit')}</button>`);
+      buttons.push(`<button class="menu-item btn-borderless details">${$a.Lang.ReturnPath('app.cf.inbox.buttons.info')}</button>`);
+    }
+    else
+    {
+      buttons.push(`<button class="menu-item btn-borderless view">${$a.Lang.ReturnPath('app.cf.inbox.buttons.view')}</button>`);
+    }
+
+    if (data.CanArchive)
+    {
+      buttons.push(`<button class="menu-item btn-borderless archive">${$a.Lang.ReturnPath('app.cf.inbox.buttons.archive')}</button>`);
+    }
+
+    // §7.5 — admins only, archived rows only. Gated on the flag, never on IsArchived.
+    if (data.CanUnarchive)
+    {
+      buttons.push(`<button class="menu-item btn-borderless unarchive">${$a.Lang.ReturnPath('app.cf.inbox.buttons.unarchive')}</button>`);
+    }
+
+    if (data.CanDelete)
+    {
+      buttons.push(`<button class="menu-item btn-borderless delete">${$a.Lang.ReturnPath('app.cf.inbox.buttons.delete')}</button>`);
+    }
+
+    // Divider between the primary action and everything that mutates the form.
+    let divider = '<div class="row-actions-divider"></div>';
+    return buttons.length <= 1 ? buttons.join('') : buttons[0] + divider + buttons.slice(1).join(divider);
+  }
+
   _rowButtonClicked(event)
   {
     let rowNode = event.target.closest('tr');
@@ -26836,7 +27074,9 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
     });
   }
 
-  // Handle bulk checkbox change — add/remove from selection Map
+  // Handle bulk checkbox change — add/remove from selection Map.
+  // Mutability comes from the ROW'S DTO flags, not from sniffing rendered buttons: the bulk bar must
+  // follow the server-computed §7 matrix (Decision 1), not whatever the menu happened to draw.
   _handleBulkCheckboxChange(checkbox)
   {
     let instanceId = checkbox.dataset.instance;
@@ -26844,11 +27084,12 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
 
     if (checkbox.checked)
     {
-      let row = checkbox.closest('tr');
+      let item = this._findBulkItem(instanceId);
       this._bulkSelection.set(instanceId, {
-        isArchived: row ? row.dataset.archived === 'true' : false,
-        canDelete: row ? row.querySelector('button.delete') !== null : false,
-        canArchive: row ? row.querySelector('button.archive') !== null : false
+        isArchived: item ? item.IsArchived === true : false,
+        canDelete: item ? item.CanDelete === true : false,
+        canArchive: item ? item.CanArchive === true : false,
+        canUnarchive: item ? item.CanUnarchive === true : false
       });
     }
     else
@@ -26856,6 +27097,94 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       this._bulkSelection.delete(instanceId);
     }
     this._updateBulkBar();
+  }
+
+  /**
+   * §5.2 cache-bust, content half. The server stamps every inbox response with its ProfileVersion
+   * token; if that differs from the token stored alongside the cached UserProfile, the cached copy
+   * describes an identity set that no longer exists (an identity linked or unlinked, MEMBERTYPE
+   * changed, or the Admin page granted/revoked while this tab stayed open).
+   *
+   * On mismatch the cached profile is dropped and the login data is refetched. Everything in this
+   * class reads the profile in _init, so the page is re-initialised from the fresh copy rather than
+   * patched field by field — a partial patch is how the two copies drift apart again.
+   *
+   * A missing token on the response (older API, or the error path) is NOT a mismatch: an absent
+   * value cannot be compared, and treating it as a change would discard a good cache over a
+   * transient failure.
+   *
+   * GUARDED TO ONE REFRESH. The comparison is only sound if the login endpoint and the inbox
+   * response build the same token from the same facts. They did not: the login site passed
+   * IsFormAdmin (class OR grant) while the inbox passed the raw grant, so a P+ without an explicit
+   * Admin-page row mismatched on EVERY fetch. Each mismatch dropped the cache, refetched the
+   * profile, re-ran OnInit and re-rendered the grid — the loader and table visibly jumped forever.
+   * That asymmetry is fixed at the source (both sides now pass HasFormAdminGrant), but this method
+   * must not be able to spin if a future disagreement appears: a stale profile is a far better
+   * failure than an unbounded refresh loop. So we refresh once per page load; a second consecutive
+   * mismatch means the two sides disagree and refetching cannot fix it — log it and keep the cached
+   * profile so the page stays usable. A page reload re-arms the guard.
+   *
+   * The marker is kept on the CLASS, not on the instance, and that is deliberate. The refresh path
+   * calls CleverForms._getUserData(), whose _gotUserData runs OnInit, and OnInit constructs a BRAND
+   * NEW FormsInbox. An instance field would therefore be wiped by the very loop it is meant to
+   * break. A class-level counter survives re-instantiation, which is the lifetime the loop lives on.
+   */
+  _checkProfileVersion(data)
+  {
+    if (!data || !data.ProfileVersion) return;
+
+    const cls = this.constructor;
+
+    let stored = Affinity2018.UserProfile && Affinity2018.UserProfile.ProfileVersion;
+    if (!stored) return;
+
+    if (stored === data.ProfileVersion)
+    {
+      // They agree — clear the guard so a genuinely later identity change can still refresh.
+      cls._profileRefreshAttempted = false;
+      return;
+    }
+
+    if (cls._profileRefreshAttempted)
+    {
+      // Second consecutive mismatch: refetching the profile will not converge, because both sides
+      // are computing from the same server state and still disagree. Report it loudly, once, and
+      // keep the working cached profile. Silence here would hide a real defect behind a jump.
+      if (!cls._profileVersionMismatchLogged)
+      {
+        cls._profileVersionMismatchLogged = true;
+        console.error(
+          '§5.2 ProfileVersion mismatch persists after a refresh — the login and inbox tokens disagree. ' +
+          'Keeping the cached profile instead of looping. stored:', stored, 'response:', data.ProfileVersion);
+      }
+      return;
+    }
+
+    cls._profileRefreshAttempted = true;
+
+    if (this.LocalDebug)
+    {
+      console.warn('§5.2 ProfileVersion changed — refreshing cached user profile.', stored, '->', data.ProfileVersion);
+    }
+
+    if ('sessionStorage' in window) sessionStorage.removeItem('UserProfile');
+
+    // Re-read from the server; _gotUserData repopulates sessionStorage and calls OnInit.
+    this._getUserData();
+  }
+
+  // Locate a loaded row by instance id across every category currently in State.
+  _findBulkItem(instanceId)
+  {
+    if (!this.State || !this.State.CategorySettings) return null;
+    for (let category in this.State.CategorySettings)
+    {
+      let settings = this.State.CategorySettings[category];
+      if (!settings || !Array.isArray(settings.Items)) continue;
+      let found = settings.Items.find(i => i.InstanceId === instanceId);
+      if (found) return found;
+    }
+    return null;
   }
 
   // Strip archived IDs from bulk selection (when "Include archived" is unchecked)
@@ -26886,31 +27215,35 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       ? $a.Lang.ReturnPath('app.cf.inbox.labels.bulk_count_singular', { count: count })
       : $a.Lang.ReturnPath('app.cf.inbox.labels.bulk_count_plural', { count: count });
 
-    // Compute button visibility from selection metadata
-    let hasNonArchived = false;
-    let hasArchived = false;
+    // Compute button visibility from the DTO flags of every selected row (Decision 1, §1.2).
+    // canArchive / canUnarchive gate the bar exactly as they gate the row menu, so the two can
+    // never disagree — the old bar keyed on IsArchived alone and offered Unarchive to non-admins.
     let allCanDelete = count > 0;
+
     for (let [, meta] of this._bulkSelection)
     {
-      if (meta.isArchived) hasArchived = true;
-      else hasNonArchived = true;
       if (!meta.canDelete) allCanDelete = false;
     }
 
-    bar.querySelector('.bulk-archive-btn').classList.toggle('hidden', !hasNonArchived);
-    bar.querySelector('.bulk-archive-reason').classList.toggle('hidden', !hasNonArchived);
-    bar.querySelector('.bulk-unarchive-btn').classList.toggle('hidden', !hasArchived);
-    bar.querySelector('.bulk-unarchive-reason').classList.toggle('hidden', !hasArchived);
+    let canBulkArchive = this._bulkSelection.size > 0
+      && Array.from(this._bulkSelection.values()).every(m => m.canArchive);
+    let canBulkUnarchive = this._bulkSelection.size > 0
+      && Array.from(this._bulkSelection.values()).every(m => m.canUnarchive);
+
+    bar.querySelector('.bulk-archive-btn').classList.toggle('hidden', !canBulkArchive);
+    bar.querySelector('.bulk-archive-reason').classList.toggle('hidden', !canBulkArchive);
+    bar.querySelector('.bulk-unarchive-btn').classList.toggle('hidden', !canBulkUnarchive);
+    bar.querySelector('.bulk-unarchive-reason').classList.toggle('hidden', !canBulkUnarchive);
     bar.querySelector('.bulk-delete-btn').classList.toggle('hidden', !allCanDelete);
   }
 
-  // Bulk archive all selected non-archived rows
+  // Bulk archive all selected rows the server says may be archived (per-row CanArchive)
   async _bulkArchive()
   {
     let ids = [];
     for (let [id, meta] of this._bulkSelection)
     {
-      if (!meta.isArchived) ids.push(id);
+      if (meta.canArchive) ids.push(id);
     }
     if (ids.length === 0) return;
 
@@ -26941,13 +27274,14 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
     Affinity2018.HidePageLoader(true);
   }
 
-  // Bulk unarchive all selected archived rows
+  // Bulk unarchive all selected rows the server says may be unarchived (per-row CanUnarchive).
+  // Gated on the flag, not on IsArchived: non-admins used to get this button on every archived row.
   async _bulkUnarchive()
   {
     let ids = [];
     for (let [id, meta] of this._bulkSelection)
     {
-      if (meta.isArchived) ids.push(id);
+      if (meta.canUnarchive) ids.push(id);
     }
     if (ids.length === 0) return;
 
@@ -28230,6 +28564,8 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       {
         nameString += `<br /><span class="lozenge affinity-light-blue shared-delegate-lozenge">${data.SharedBy}</span>`;
       }
+      let identityLozenge = this._actingIdentityLozenge(data);
+      if (identityLozenge) nameString += `<br />${identityLozenge}`;
 
       nameString = this._checkForSearchMatch(category, 'TemplateDescription', nameString);
       relatesTo = this._checkForSearchMatch(category, 'RelatesTo', relatesTo);
@@ -28244,42 +28580,8 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       previousAssigneeName = this._checkForSearchMatch(category, 'PreviousAssigneeName', previousAssigneeName);
       lastActionTaken = this._checkForSearchMatch(category, 'LastActionTaken', lastActionTaken);
 
-      // Build row action buttons — archived rows get View + Unarchive only
-      let actionButtons = '';
-      if (data.IsArchived)
-      {
-        actionButtons += `<button class="menu-item btn-borderless view">${$a.Lang.ReturnPath('app.cf.inbox.buttons.view')}</button>`;
-        actionButtons += `<div class="row-actions-divider"></div>`;
-        actionButtons += `<button class="menu-item btn-borderless unarchive">${$a.Lang.ReturnPath('app.cf.inbox.buttons.unarchive')}</button>`;
-        if (data.CanDelete)
-        {
-          actionButtons += `<div class="row-actions-divider"></div>`;
-          actionButtons += `<button class="menu-item btn-borderless delete">${$a.Lang.ReturnPath('app.cf.inbox.buttons.delete')}</button>`;
-        }
-      }
-      else
-      {
-        if (data.CanEdit)
-        {
-          actionButtons += `<button class="menu-item btn-borderless edit">${$a.Lang.ReturnPath('app.cf.inbox.buttons.edit')}</button>`;
-          actionButtons += `<button class="menu-item btn-borderless details">${$a.Lang.ReturnPath('app.cf.inbox.buttons.info')}</button>`;
-        }
-        else
-        {
-          actionButtons += `<button class="menu-item btn-borderless view">${$a.Lang.ReturnPath('app.cf.inbox.buttons.view')}</button>`;
-        }
-        if (data.CanArchive)
-        {
-          actionButtons += `<div class="row-actions-divider"></div>`;
-          actionButtons += `<button class="menu-item btn-borderless archive">${$a.Lang.ReturnPath('app.cf.inbox.buttons.archive')}</button>`;
-        }
-        if (data.CanDelete)
-        {
-          actionButtons += `<div class="row-actions-divider"></div>`;
-          actionButtons += `<button class="menu-item btn-borderless delete">${$a.Lang.ReturnPath('app.cf.inbox.buttons.delete')}</button>`;
-        }
-      }
-
+      // Build row action buttons from the server-computed flag set (§1.2)
+      let actionButtons = this._rowActionButtons(data);
       let actionCell = `<td class="buttons"><div class="row-actions"><span class="row-actions-trigger" tabindex="0">&#8942;</span><div class="row-actions-menu">${actionButtons}</div></div></td>`;
 
       // Checkbox cell for bulk selection (admin mode only)
@@ -28577,6 +28879,8 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       {
         nameString += `<br /><span class="lozenge affinity-light-blue shared-delegate-lozenge">${data.SharedBy}</span>`;
       }
+      let identityLozenge = this._actingIdentityLozenge(data);
+      if (identityLozenge) nameString += `<br />${identityLozenge}`;
 
       nameString = this._checkForSearchMatch(category, 'TemplateDescription', nameString);
       relatesTo = this._checkForSearchMatch(category, 'RelatesTo', relatesTo);
@@ -28587,20 +28891,7 @@ Affinity2018.Classes.Apps.CleverForms.FormsInbox = class
       currentAssigneeName = this._checkForSearchMatch(category, 'CurrentAssigneeName', currentAssigneeName);
       completedByName = this._checkForSearchMatch(category, 'CompletedByName', completedByName);
       
-      let actionButtons = '';
-      if (data.CanEdit)
-      {
-        actionButtons += `<button class="menu-item btn-borderless edit">${$a.Lang.ReturnPath('app.cf.inbox.buttons.edit')}</button>`;
-      }
-      else
-      {
-        actionButtons += `<button class="menu-item btn-borderless view">${$a.Lang.ReturnPath('app.cf.inbox.buttons.view')}</button>`;
-      }
-      if (data.CanDelete)
-      {
-        actionButtons += `<div class="row-actions-divider"></div>`;
-        actionButtons += `<button class="menu-item btn-borderless delete">${$a.Lang.ReturnPath('app.cf.inbox.buttons.delete')}</button>`;
-      }
+      let actionButtons = this._rowActionButtons(data);
 
       let actionCell = `<td class="buttons"><div class="row-actions"><span class="row-actions-trigger" tabindex="0">&#8942;</span><div class="row-actions-menu">${actionButtons}</div></div></td>`;
 
@@ -29047,7 +29338,7 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
 
       // Search / API
       '_attemptSearchDebounced', '_attemptSearch',
-      '_gotResults',
+      '_gotResults', '_checkProfileVersion',
 
       // Search input
       '_onSearchInput', '_onSearchClear',
@@ -29069,6 +29360,9 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
       '_enterSelectMode', '_exitSelectMode',
       '_toggleSelectItem', '_updateBulkBar',
       '_bulkArchive', '_bulkUnarchive', '_bulkDelete', '_bulkClearSelection',
+
+      // §1.2 flag-driven rendering
+      '_actingIdentityFlag',
 
       // Mode switching
       '_applyMode', '_switchMode', '_captureFilterState', '_restoreFilterState',
@@ -29119,7 +29413,13 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
     this.MemberType = Affinity2018.UserProfile.MemberType ?? 'null';
     this.IsFormAdmin = Affinity2018.UserProfile.IsFormAdmin ?? false;
 
-    if (this.MemberType === "P" || this.IsFormAdmin)
+    // §5.3 — the mode predicate reads the PAIRED identities, not the session row. A user logged in
+    // as an M identity with a linked P identity used to get User mode with no admin toggle, despite
+    // holding admin rights. Display-only: row flags stay server-computed.
+    this.Identities = Array.isArray(Affinity2018.UserProfile.Identities) ? Affinity2018.UserProfile.Identities : [];
+    this.HasAdminIdentity = this.Identities.some(i => i && i.memberType === 'P');
+
+    if (this.MemberType === "P" || this.IsFormAdmin || this.HasAdminIdentity)
     {
       this.IsPayrollAdmin = true;
       this.ViewMode = this.AdminDefaultView;
@@ -29548,34 +29848,90 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
     return String(text).replace(new RegExp(safe, 'gi'), (match) => `<em class="search-match">${match}</em>`);
   }
 
-  // Determine available actions for a row item
-  _actionsFor(item)
+  /**
+   * §10 — the acting-identity flag for the card/sheet badges.
+   *
+   * Only shown when the user has more than one identity; single-identity accounts see nothing.
+   * Label format: `Role – DisplayName (EmployeeNo)`, e.g. "M – Kate Smith (300424)".
+   * Display-only (§1.1 rule 5).
+   */
+  _actingIdentityFlag(item)
   {
-    let a = [];
-    if (this.ViewMode === 'User')
+    if (!item || !item.ActingMemberType) return '';
+    if (!this.Identities || this.Identities.length < 2) return '';
+
+    let memberType = item.ActingMemberType;
+    let employeeNo = null;
+    let personName = null;
+
+    if (memberType === 'M')
     {
-      a.push(item.CanEdit ? 'edit' : 'view');
-      if (item.CanDelete) a.push('delete');
+      employeeNo = item.CurrentAssigneeEmployeeNo || Affinity2018.UserProfile.EmployeeNumber;
     }
     else
     {
-      if (item.IsArchived)
+      // Admin classes (P+/P/FormAdmin): find the linked identity of that class.
+      // KNOWN LIMITATION: two linked identities of the same class are indistinguishable
+      // client-side (no server-projected ActingEmployeeNo) — prefer the primary one.
+      let matches = this.Identities.filter(i => i && (
+        (memberType === 'FormAdmin' && i.isFormAdmin && i.memberType !== 'P')
+        || (memberType === 'P+' && i.memberType === 'P' && i.isSystemAdmin)
+        || (memberType === 'P' && i.memberType === 'P' && !i.isSystemAdmin)
+      ));
+      let identity = matches.length > 1
+        ? matches.find(i => i.isPrimary) || matches[0]
+        : matches[0];
+      if (identity)
       {
-        a.push('view');
-        a.push('unarchive');
-        if (item.CanDelete) a.push('delete');
+        employeeNo = identity.employeeNo;
+        personName = identity.personName || identity.displayName;
+      }
+    }
+
+    let label;
+    if (employeeNo === null || employeeNo === undefined || employeeNo === '')
+    {
+      // No matching identity — fall back to the bare class label.
+      label = memberType === 'M'
+        ? `M ${item.CurrentAssigneeEmployeeNo || Affinity2018.UserProfile.EmployeeNumber}`
+        : memberType;
+    }
+    else
+    {
+      // Role segment: the server-projected friendly role name when present (LoginGateway-style
+      // wording — "Team Member", "Payroll Manager", "Form Admin"), else the bare class code.
+      let matchedIdentity = null;
+      if (memberType === 'M')
+      {
+        matchedIdentity = this.Identities.find(i => i && i.employeeNo === parseInt(employeeNo, 10));
+        if (matchedIdentity) personName = matchedIdentity.personName || matchedIdentity.displayName;
       }
       else
       {
-        if (item.CanEdit) { a.push('edit'); a.push('info'); }
-        else a.push('view');
-        if (item.CanArchive) a.push('archive');
-        if (item.CanDelete) a.push('delete');
+        matchedIdentity = this.Identities.find(i => i && i.employeeNo === employeeNo);
       }
+      let roleSegment = matchedIdentity && matchedIdentity.roleDescription || memberType;
+      label = personName
+        ? `${roleSegment} – ${personName} (${employeeNo})`
+        : `${roleSegment} (${employeeNo})`;
     }
-    return a;
+
+    return `<span class="m-flag m-flag-identity">${this._icon('users', 13, 2)}${label}</span>`;
   }
 
+  // Determine available actions for a row item — purely from server-computed flags (§1.2).
+  // The User/Admin branch is gone: the flag set already encodes the §7 row, so a mode switch must
+  // not change what a row permits.
+  _actionsFor(item)
+  {
+    let a = [];
+    a.push(item.CanEdit ? 'edit' : 'view');
+    if (item.CanEdit) a.push('info');
+    if (item.CanArchive) a.push('archive');
+    if (item.CanUnarchive) a.push('unarchive');
+    if (item.CanDelete) a.push('delete');
+    return a;
+  }
   get _ACTION_META()
   {
     return {
@@ -29707,9 +30063,13 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
 
       let overdueHtml = item.IsOverdue ? `<span class="m-flag m-flag-overdue">${this._icon('clock', 13, 2)}Overdue</span>` : '';
       let archivedHtml = item.IsArchived ? `<span class="m-flag m-flag-archived">${this._icon('archive', 13, 2)}Archived</span>` : '';
-      let sharedHtml = item.SharedBy
-        ? `<div class="m-card-badges"><span class="m-flag m-flag-shared">${this._icon('users', 13, 2)}${item.SharedBy.replace(/\s*\(delegated\)\s*/i, '')}</span></div>`
-        : '';
+      let identityHtml = this._actingIdentityFlag(item);
+
+      // §10 — the acting-identity flag shares the badges row with the delegated flag.
+      let badges = [];
+      if (item.SharedBy) badges.push(`<span class="m-flag m-flag-shared">${this._icon('users', 13, 2)}${item.SharedBy.replace(/\s*\(delegated\)\s*/i, '')}</span>`);
+      if (identityHtml) badges.push(identityHtml);
+      let sharedHtml = badges.length > 0 ? `<div class="m-card-badges">${badges.join('')}</div>` : '';
 
       let kebabHtml = !this._selectMode
         ? `<button class="m-card-kebab" data-action="kebab" data-instance="${item.InstanceId}" aria-label="Actions">&#8942;</button>`
@@ -30279,8 +30639,78 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
     RESULTS HANDLING & CARD RENDERING
   ==========================================================================*/
 
+  /**
+   * §5.2 cache-bust, content half — mirrors the desktop inbox.
+   *
+   * The server stamps every inbox response with its ProfileVersion token. A difference from the
+   * token stored with the cached UserProfile means the identity facts changed while this tab stayed
+   * open, so the cached copy is dropped and the login data refetched.
+   *
+   * A missing token on the response is not a mismatch: an absent value cannot be compared, and
+   * treating it as a change would throw away a good cache over a transient API failure.
+   *
+   * GUARDED TO ONE REFRESH. The comparison is only sound if the login endpoint and the inbox
+   * response build the same token from the same facts. They did not: the login site passed
+   * IsFormAdmin (class OR grant) while the inbox passed the raw grant, so a P+ without an explicit
+   * Admin-page row mismatched on EVERY fetch. Each mismatch dropped the cache, refetched the
+   * profile, re-ran OnInit and re-rendered the card list — the page visibly jumped on a loop. That
+   * asymmetry is fixed at the source (both sides now pass HasFormAdminGrant), but this method must
+   * not be able to spin if a future disagreement appears: a stale profile is a far better failure
+   * than an unbounded refresh loop. So we refresh once per page load; a second consecutive mismatch
+   * means the two sides disagree and refetching cannot fix it — log it and keep the cached profile.
+   * A page reload re-arms the guard.
+   *
+   * The marker is kept on the CLASS, not on the instance, and that is deliberate. The refresh path
+   * re-runs the application OnInit, which constructs a BRAND NEW FormsInboxMobile. An instance field
+   * would be wiped by the very loop it is meant to break; a class-level counter survives it.
+   */
+  _checkProfileVersion(data)
+  {
+    if (!data || !data.ProfileVersion) return;
+
+    const cls = this.constructor;
+
+    let stored = Affinity2018.UserProfile && Affinity2018.UserProfile.ProfileVersion;
+    if (!stored) return;
+
+    if (stored === data.ProfileVersion)
+    {
+      // They agree — clear the guard so a genuinely later identity change can still refresh.
+      cls._profileRefreshAttempted = false;
+      return;
+    }
+
+    if (cls._profileRefreshAttempted)
+    {
+      // Second consecutive mismatch: refetching will not converge. Report it once, keep the cached
+      // profile, and stay usable rather than looping.
+      if (!cls._profileVersionMismatchLogged)
+      {
+        cls._profileVersionMismatchLogged = true;
+        console.error(
+          '§5.2 ProfileVersion mismatch persists after a refresh — the login and inbox tokens disagree. ' +
+          'Keeping the cached profile instead of looping. stored:', stored, 'response:', data.ProfileVersion);
+      }
+      return;
+    }
+
+    cls._profileRefreshAttempted = true;
+
+    if (this.LocalDebug)
+    {
+      console.warn('§5.2 ProfileVersion changed — refreshing cached user profile.', stored, '->', data.ProfileVersion);
+    }
+
+    if ('sessionStorage' in window) sessionStorage.removeItem('UserProfile');
+
+    // Re-read from the server; _gotUserData repopulates sessionStorage and calls OnInit.
+    this.CleverForms._getUserData();
+  }
+
   _gotResults(data, isAppend = false)
   {
+    this._checkProfileVersion(data);
+
     for (let category in this.State.CategorySettings)
     {
       if (
@@ -31182,6 +31612,7 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
 
     let overdueHtml = item.IsOverdue ? `<span class="m-flag m-flag-overdue">${this._icon('clock', 13, 2)}Overdue</span>` : '';
     let sharedHtml = item.SharedBy ? `<span class="m-flag m-flag-shared">${this._icon('users', 13, 2)}${item.SharedBy.replace(/\s*\(delegated\)\s*/i, '')}</span>` : '';
+    let identityHtml = this._actingIdentityFlag(item);
 
     let html = `
       <div class="m-sheet-head">
@@ -31196,6 +31627,7 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
             <span class="m-lozenge m-tone-${st.tone}">${st.label}</span>
             ${overdueHtml}
             ${sharedHtml}
+            ${identityHtml}
           </div>
         </div>
         <div class="m-detail-grid">${gridHtml}</div>
@@ -31482,9 +31914,10 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
     for (let item of items)
     {
       this._bulkSelection.set(item.InstanceId, {
-        isArchived: item.IsArchived,
-        canDelete: item.CanDelete,
-        canArchive: item.CanArchive
+        isArchived: item.IsArchived === true,
+        canDelete: item.CanDelete === true,
+        canArchive: item.CanArchive === true,
+        canUnarchive: item.CanUnarchive === true
       });
     }
     this._renderCards();
@@ -31503,9 +31936,10 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
       if (item)
       {
         this._bulkSelection.set(instanceId, {
-          isArchived: item.IsArchived,
-          canDelete: item.CanDelete,
-          canArchive: item.CanArchive
+          isArchived: item.IsArchived === true,
+          canDelete: item.CanDelete === true,
+          canArchive: item.CanArchive === true,
+          canUnarchive: item.CanUnarchive === true
         });
       }
     }
@@ -31541,18 +31975,18 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
     this._bulkbarNode.classList.remove('hidden');
     this._bulkbarNode.querySelector('.m-bulkbar-count').textContent = `${count} form${count !== 1 ? 's' : ''} selected`;
 
-    let hasNonArchived = false;
-    let hasArchived = false;
     let allCanDelete = count > 0;
     for (let [, meta] of this._bulkSelection)
     {
-      if (meta.isArchived) hasArchived = true;
-      else hasNonArchived = true;
       if (!meta.canDelete) allCanDelete = false;
     }
 
-    this._bulkbarNode.querySelector('.m-bb-archive').classList.toggle('hidden', !hasNonArchived);
-    this._bulkbarNode.querySelector('.m-bb-unarchive').classList.toggle('hidden', !hasArchived);
+    // Gate the bulk actions on each row's DTO flags, exactly as the row sheet does (§1.2).
+    let canBulkArchive = count > 0 && Array.from(this._bulkSelection.values()).every(m => m.canArchive);
+    let canBulkUnarchive = count > 0 && Array.from(this._bulkSelection.values()).every(m => m.canUnarchive);
+
+    this._bulkbarNode.querySelector('.m-bb-archive').classList.toggle('hidden', !canBulkArchive);
+    this._bulkbarNode.querySelector('.m-bb-unarchive').classList.toggle('hidden', !canBulkUnarchive);
     this._bulkbarNode.querySelector('.m-bb-delete').classList.toggle('hidden', !allCanDelete);
   }
 
@@ -31568,7 +32002,7 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
   async _bulkArchive()
   {
     let ids = [];
-    for (let [id, meta] of this._bulkSelection) { if (!meta.isArchived) ids.push(id); }
+    for (let [id, meta] of this._bulkSelection) { if (meta.canArchive) ids.push(id); }
     if (ids.length === 0) return;
 
     let reason = await this._showReasonDialog('archive');
@@ -31594,7 +32028,7 @@ Affinity2018.Classes.Apps.CleverForms.FormsInboxMobile = class
   async _bulkUnarchive()
   {
     let ids = [];
-    for (let [id, meta] of this._bulkSelection) { if (meta.isArchived) ids.push(id); }
+    for (let [id, meta] of this._bulkSelection) { if (meta.canUnarchive) ids.push(id); }
     if (ids.length === 0) return;
 
     let reason = await this._showReasonDialog('unarchive');
