@@ -21257,10 +21257,14 @@ Affinity2018.Classes.Apps.CleverForms.Form = class // extends Affinity2018.Class
                 listNode.dataset.refId = id;
                 listNode.value = data.Identities[0].Identifier;
                 target.appendChild(listNode);
-                // Hide the recipient div when the only recipient is the current user (or a linked
-                // identity) — e.g. self-approved forms where the initiator is also the sole approver.
+                // Hide the recipient div ONLY for genuine self-approval: the sole recipient is
+                // the form initiator's own identity. Shared group identities the current user
+                // merely belongs to (e.g. UIM) must stay visible — they route to the group, not to self.
                 // The data-guid is still set so the submit path sends the correct identity.
-                if (excludeGuids.contains(data.Identities[0].Identifier.toLowerCase())) listNode.classList.add('hidden');
+                var recipientGuid = data.Identities[0].Identifier.toLowerCase();
+                var initState = (this.HistoryData || []).find(function (h) { return h.ActionTaken === 'Initiate Form' && h.Originator; });
+                var initiatorGuid = initState ? initState.Originator.toLowerCase() : '';
+                if (excludeGuids.contains(recipientGuid) && recipientGuid === initiatorGuid) listNode.classList.add('hidden');
               }
               else if (data.Identities.length > 1)
               {
