@@ -33274,23 +33274,6 @@ body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox
 body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper span.archived-lozenge {
   display: inline-block !important;
 }
-body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper span.acting-identity-lozenge {
-  display: inline-block !important;
-  opacity: 0.85;
-}
-body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper span.acting-identity-lozenge.member-identity-lozenge {
-  background: #16c1f3;
-  color: white;
-}
-body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper span.acting-identity-lozenge.form-admin-identity-lozenge {
-  background: #106eb6;
-  color: white;
-}
-body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper span.acting-identity-lozenge.admin-identity-lozenge {
-  background: #106eb6;
-  color: white;
-  font-weight: 700;
-}
 body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper table.inbox-grid tbody tr[data-overdue="true"] td:first-child:not(.bulk-check),
 body.ui2025.uiupdate.inbox div.pagewrapper div.pagecontent div.content div.inbox-v2-wrapper table.inbox-grid tbody tr[data-overdue="true"] td[data-name="TemplateDescription"] {
   padding-left: 10px !important;
@@ -34305,11 +34288,6 @@ body.ui2025.uiupdate.inbox.mobile .m-flag-archived {
 body.ui2025.uiupdate.inbox.mobile .m-flag-shared {
   background: #e7f0f7;
   color: #176ba7;
-}
-body.ui2025.uiupdate.inbox.mobile .m-flag-identity {
-  background: #e7f0f7;
-  color: #176ba7;
-  opacity: 0.85;
 }
 body.ui2025.uiupdate.inbox.mobile .m-sk-card {
   background: white;
